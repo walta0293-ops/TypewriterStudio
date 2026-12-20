@@ -524,7 +524,7 @@ fun TypewriterApp(context: Context) {
                                 playing, countdown, onRun = { startRun() }, onStop = { stopRun() }, t = t, exporting = exporting,
                                 onSpeak = { speakText(draft) },
                                 onExportVideo = {
-                                    if (!exporting && draft.isNotBlank()) { exporting = true; scope.launch { exportVideo(context, draft, activeTypeface, paperColors[paper.coerceIn(0, paperColors.size - 1)], inkColors[ink.coerceIn(0, inkColors.size - 1)], speed); exporting = false } }
+                                    if (!exporting && draft.isNotBlank()) { exporting = true; scope.launch { exportVideo(context, draft, activeTypeface, paperColors[paper.coerceIn(0, paperColors.size - 1)], inkColors[ink.coerceIn(0, inkColors.size - 1)], speed, signed, sigStyle); exporting = false } }
                                 })
                             Tool.Lamp -> LampPanel(lamp, ::setLamp, arabic)
                             Tool.Settings -> SettingsPanel(sounds, { sounds = it; prefs.edit().putBoolean("sounds", it).apply() }, arabic, { arabic = it; prefs.edit().putBoolean("arabic", it).apply() }, t, ambience, { ambience = it; prefs.edit().putBoolean("ambience", it).apply() }, voiceOn, { voiceOn = it; prefs.edit().putBoolean("voiceOn", it).apply() }, voiceRate, { voiceRate = it; prefs.edit().putFloat("voiceRate", it).apply() }, voicePitch, { voicePitch = it; prefs.edit().putFloat("voicePitch", it).apply() })
@@ -1190,7 +1190,7 @@ private fun SettingsPanel(sounds: Boolean, onSounds: (Boolean) -> Unit, arabic: 
         Chip(arabic, { onArabic(true) }) { Text("العربية", color = Color(0xFFF1E2C8)) }
         Chip(!arabic, { onArabic(false) }) { Text("English", color = Color(0xFFF1E2C8)) }
     }
-    Text("TYPEWRITER STUDIO  •  VERSION 1.9.0", color = Color(0xFF9B7B59), fontSize = 9.sp, letterSpacing = 1.5.sp, modifier = Modifier.padding(top = 14.dp))
+    Text("TYPEWRITER STUDIO  •  VERSION 1.9.1", color = Color(0xFF9B7B59), fontSize = 9.sp, letterSpacing = 1.5.sp, modifier = Modifier.padding(top = 14.dp))
 }
 
 private fun typeFeedback(old: String, new: String) {
@@ -1455,14 +1455,17 @@ private fun backupNotes(context: Context, notes: List<Note>) {
 }
 
 /** Renders the typing animation to a vertical MP4 (720x1280, H.264, no audio) and opens the share sheet. */
-private suspend fun exportVideo(context: Context, text: String, tf: Typeface, paper: Color, ink: Color, speed: Float) {
+private suspend fun exportVideo(context: Context, text: String, tf: Typeface, paper: Color, ink: Color, speed: Float, signed: Boolean = false, sigStyle: Int = 0) {
     withContext(Dispatchers.IO) {
         var codec: MediaCodec? = null; var muxer: MediaMuxer? = null
         try {
             val w = 720; val h = 1280; val fps = 24
             val chars = clusters(text).size.coerceAtLeast(1)
             val seconds = (chars / speed.coerceAtLeast(2f)).coerceIn(4f, 25f)
-            val frames = (seconds * fps).toInt()
+            val typingFrames = (seconds * fps).toInt()
+            val holdFrames = if (signed) fps * 2 else fps / 2
+            val frames = typingFrames + holdFrames
+            val sigBmp = if (signed) loadSignatureBitmap(context) else null
             val dir = File(context.cacheDir, "exports").apply { mkdirs() }
             val file = File(dir, "typewriter-" + System.currentTimeMillis() + ".mp4")
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
@@ -1496,7 +1499,7 @@ private suspend fun exportVideo(context: Context, text: String, tf: Typeface, pa
                 }
             }
             for (f in 0 until frames) {
-                val shown = (chars * (f + 1) / frames).coerceIn(0, chars)
+                val shown = (chars * (f + 1) / typingFrames).coerceIn(0, chars)
                 val endIdx = if (shown == 0) 0 else clusters(text)[shown - 1].second
                 val c = AndroidCanvas(bmp)
                 c.drawColor(0xFF181818.toInt())
@@ -1504,8 +1507,54 @@ private suspend fun exportVideo(context: Context, text: String, tf: Typeface, pa
                 c.drawRoundRect(RectF(36f, 90f, w - 36f, h - 90f), 36f, 36f, paperPaint)
                 val layout = buildLayout(text.substring(0, endIdx), tf, 40f, w - 170, ink.toArgb(), 1f, 0.35f, 1.7f)
                 c.save(); c.translate(85f, 190f); layout.draw(c); c.restore()
-                val brand = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = tf; textSize = 30f; color = ink.toArgb(); alpha = 160; textAlign = Paint.Align.CENTER }
-                c.drawText("إرث الحروف", w / 2f, h - 130f, brand)
+                // blinking typing cursor at the current writing point
+                if (f < typingFrames && (f * 2 / fps) % 2 == 0) {
+                    val lastLine = layout.lineCount - 1
+                    val lineEmpty = layout.getLineStart(lastLine) == layout.getLineEnd(lastLine)
+                    val rtl = if (endIdx == 0) text.firstOrNull()?.let { isArabicCh(it) } ?: true
+                        else layout.getParagraphDirection(lastLine) == Layout.DIR_RIGHT_TO_LEFT
+                    val lx = when {
+                        lineEmpty -> if (rtl) layout.width.toFloat() else 0f
+                        rtl -> layout.getLineLeft(lastLine)
+                        else -> layout.getLineRight(lastLine)
+                    }
+                    val cursorX = 85f + lx + if (rtl) -9f else 9f
+                    val cursorTop = 190f + layout.getLineTop(lastLine) + 6f
+                    val cursorBottom = 190f + layout.getLineBottom(lastLine) - 6f
+                    val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFD9412F.toInt() }
+                    c.drawRoundRect(RectF(cursorX - 3f, cursorTop, cursorX + 3f, cursorBottom), 3f, 3f, cursorPaint)
+                }
+                // signature appears after typing finishes, in the chosen style (no plain brand text)
+                if (sigBmp != null && f >= typingFrames) {
+                    val r = ((f - typingFrames + 1).toFloat() / holdFrames).coerceIn(0f, 1f)
+                    val sigW = 360f; val sigH = sigW * sigBmp.height / sigBmp.width
+                    val left = (w - sigW) / 2f; val top = h - 150f - sigH
+                    fun drawSig(alpha: Float = 1f, dy: Float = 0f, tint: Int = ink.toArgb(), scale: Float = 1f) {
+                        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                            isFilterBitmap = true
+                            this.alpha = (255 * alpha.coerceIn(0f, 1f)).toInt()
+                            colorFilter = PorterDuffColorFilter(tint, PorterDuff.Mode.SRC_IN)
+                        }
+                        c.save()
+                        if (scale != 1f) c.scale(scale, scale, w / 2f, top + sigH / 2f)
+                        c.drawBitmap(sigBmp, null, RectF(left, top + dy, left + sigW, top + dy + sigH), paint)
+                        c.restore()
+                    }
+                    when (sigStyle) {
+                        1 -> drawSig(alpha = r)
+                        2 -> drawSig(alpha = (r * 1.6f).coerceAtMost(1f), scale = 1.55f - 0.55f * r)
+                        3 -> drawSig(alpha = r, dy = (1f - r) * 60f)
+                        4 -> {
+                            c.save(); c.clipRect(left + sigW * (1f - r) - 2f, top - 12f, left + sigW + 2f, top + sigH + 12f)
+                            drawSig(alpha = 0.35f, dy = -3f, tint = 0xFFE8C18D.toInt())
+                            drawSig(alpha = 0.35f, dy = 3f, tint = 0xFFE8C18D.toInt())
+                            drawSig(tint = 0xFFB8862B.toInt())
+                            c.restore()
+                        }
+                        5 -> { c.save(); c.clipRect(left - 2f, top - 10f, left + sigW * r + 2f, top + sigH + 10f); drawSig(); c.restore() }
+                        else -> { c.save(); c.clipRect(left + sigW * (1f - r) - 2f, top - 10f, left + sigW + 2f, top + sigH + 10f); drawSig(); c.restore() }
+                    }
+                }
                 bmp.getPixels(pixels, 0, w, 0, 0, w, h)
                 val inIdx = codec.dequeueInputBuffer(10000)
                 if (inIdx >= 0) {
