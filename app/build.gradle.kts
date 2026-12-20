@@ -1,4 +1,5 @@
 import java.net.HttpURLConnection
+import java.util.Base64
 import java.net.URL
 
 plugins {
@@ -83,7 +84,7 @@ val restoreBinaryAssets by tasks.registering {
             .filter { it.isFile && it.name.endsWith(".b64") }
             .forEach { encoded ->
                 val target = File(encoded.parentFile, encoded.name.removeSuffix(".b64"))
-                target.writeBytes(java.util.Base64.getMimeDecoder().decode(encoded.readText()))
+                target.writeBytes(Base64.getMimeDecoder().decode(encoded.readText()))
                 encoded.delete()
             }
     }
