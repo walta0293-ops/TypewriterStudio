@@ -73,3 +73,23 @@ val downloadFonts by tasks.registering {
     }
 }
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(downloadFonts) }
+
+// Binary assets are stored in the repository as .b64 text files (see the GitHub
+// workflow). Decode them and remove the .b64 copies before resources are merged,
+// because AAPT rejects unknown file extensions inside res/ folders.
+val restoreBinaryAssets by tasks.registering {
+    doLast {
+        rootProject.projectDir.walkTopDown()
+            .filter { it.isFile && it.name.endsWith(".b64") }
+            .forEach { encoded ->
+                val target = File(encoded.parentFile, encoded.name.removeSuffix(".b64"))
+                target.writeBytes(java.util.Base64.getMimeDecoder().decode(encoded.readText()))
+                encoded.delete()
+            }
+    }
+}
+tasks.matching {
+    it.name == "preBuild" ||
+        (it.name.startsWith("merge") && it.name.endsWith("Resources")) ||
+        (it.name.startsWith("process") && it.name.endsWith("Resources"))
+}.configureEach { dependsOn(restoreBinaryAssets) }
