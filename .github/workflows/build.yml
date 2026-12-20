@@ -1,0 +1,33 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore binary assets
+        run: |
+          for f in $(find . -name '*.b64'); do base64 -d "$f" > "${f%.b64}"; done
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace || (sleep 45 && gradle assembleDebug --stacktrace)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TypewriterStudio-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
