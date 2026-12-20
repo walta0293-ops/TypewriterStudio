@@ -19,6 +19,10 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaPlayer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.media.audiofx.PresetReverb
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.media.ToneGenerator
 import android.os.Bundle
 import android.text.Layout
@@ -108,7 +112,7 @@ data class Note(val id: Long, val title: String, val body: String, val date: Lon
 /** intensity 0.1..1 | spread = cone angle in degrees | reach = cone length in % of page height */
 data class Lamp(val on: Boolean = true, val intensity: Float = .8f, val spread: Float = 140f, val reach: Float = 220f)
 
-private const val MAX_CHARS = 3000
+private const val MAX_CHARS = 20000
 private const val BELL_AT = 34
 
 private class FontStyle(val ar: String, val en: String, var typeface: Typeface,
@@ -304,7 +308,10 @@ fun TypewriterApp(context: Context) {
     var paper by remember { mutableIntStateOf(prefs.getInt("paper", 0)) }
     var ink by remember { mutableIntStateOf(prefs.getInt("ink", 0)) }
     var font by remember { mutableIntStateOf(prefs.getInt("font", 0)) }
-    var fsize by remember { mutableIntStateOf(prefs.getInt("fsize", 1)) }
+    var fsize by remember { mutableIntStateOf(run { val v = prefs.getInt("fsize", 18); if (v in 0..7) fontSizes[v] else v.coerceIn(10, 40) }) }
+    var textShadow by remember { mutableFloatStateOf(prefs.getFloat("textShadow", 0f)) }
+    var textStretch by remember { mutableFloatStateOf(prefs.getFloat("textStretch", 1f)) }
+    var writeMode by remember { mutableIntStateOf(prefs.getInt("writeMode", 0)) }
     var power by remember { mutableFloatStateOf(prefs.getFloat("power", 1f)) }
     var jitter by remember { mutableFloatStateOf(prefs.getFloat("jitter", 0.5f)) }
     var lineGap by remember { mutableFloatStateOf(prefs.getFloat("lineGap", 1.55f)) }
@@ -315,11 +322,12 @@ fun TypewriterApp(context: Context) {
     var timerSec by remember { mutableIntStateOf(prefs.getInt("timerSec", 0)) }
     var clearFirst by remember { mutableStateOf(prefs.getBoolean("clearFirst", true)) }
     var sounds by remember { mutableStateOf(prefs.getBoolean("sounds", true)) }
-    var ambience by remember { mutableStateOf(prefs.getBoolean("ambience", false)) }
+    var musicStyle by remember { mutableIntStateOf(prefs.getInt("musicStyle", if (prefs.getBoolean("ambience", false)) 0 else -1)) }
     var bgStyle by remember { mutableIntStateOf(prefs.getInt("bgStyle", 0)) }
     var voiceOn by remember { mutableStateOf(prefs.getBoolean("voiceOn", false)) }
     var voiceRate by remember { mutableFloatStateOf(prefs.getFloat("voiceRate", 0.82f)) }
-    var voicePitch by remember { mutableFloatStateOf(prefs.getFloat("voicePitch", 0.78f)) }
+    var voicePitch by remember { mutableFloatStateOf(prefs.getFloat("voicePitch", 0.72f)) }
+    var voiceEffect by remember { mutableIntStateOf(prefs.getInt("voiceEffect", 1)) }
     var exporting by remember { mutableStateOf(false) }
     var lamp by remember {
         mutableStateOf(Lamp(prefs.getBoolean("lampOn", true), prefs.getFloat("lampInt", .8f), prefs.getFloat("lampSpread2", 140f), prefs.getFloat("lampReach", 220f)))
@@ -344,17 +352,61 @@ fun TypewriterApp(context: Context) {
         ttsRef[0] = engine
         onDispose { try { engine?.stop(); engine?.shutdown() } catch (_: Exception) {} }
     }
+    val voicePlayerRef = remember { arrayOfNulls<MediaPlayer>(1) }
+    fun playVoiceFile(file: File) {
+        try {
+            voicePlayerRef[0]?.release()
+            val player = MediaPlayer()
+            player.setDataSource(file.absolutePath)
+            player.prepare()
+            val pitchMul = when (voiceEffect) { 3 -> 0.72f; 4 -> 0.85f; 1 -> 0.92f; else -> 1f }
+            try { player.playbackParams = player.playbackParams.setPitch(pitchMul) } catch (_: Exception) {}
+            val preset = when (voiceEffect) {
+                1 -> PresetReverb.PRESET_LARGEHALL
+                2 -> PresetReverb.PRESET_LARGEROOM
+                3 -> PresetReverb.PRESET_SMALLROOM
+                4 -> PresetReverb.PRESET_PLATE
+                else -> PresetReverb.PRESET_NONE
+            }
+            if (preset != PresetReverb.PRESET_NONE) {
+                try { PresetReverb(0, player.audioSessionId).apply { this.preset = preset; enabled = true } } catch (_: Exception) {}
+            }
+            player.setOnCompletionListener { try { it.release() } catch (_: Exception) {} }
+            voicePlayerRef[0] = player
+            player.start()
+        } catch (_: Exception) {}
+    }
     fun speakText(text: String) {
         if (text.isBlank()) return
         try {
-            ttsRef[0]?.setSpeechRate(voiceRate.coerceIn(0.5f, 1.4f))
-            ttsRef[0]?.setPitch(voicePitch.coerceIn(0.5f, 1.4f))
-            ttsRef[0]?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "typewriter-voice")
+            val engine = ttsRef[0] ?: return
+            engine.setSpeechRate(voiceRate.coerceIn(0.5f, 1.4f))
+            engine.setPitch(voicePitch.coerceIn(0.4f, 1.4f))
+            // prefer a male Arabic voice when the device offers one
+            try {
+                val male = engine.voices?.firstOrNull { v ->
+                    v.locale.language == "ar" && (v.name.contains("male", true) || v.name.contains("-m-", true) || v.name.endsWith("m", true))
+                }
+                if (male != null) engine.voice = male
+            } catch (_: Exception) {}
+            if (voiceEffect == 0) {
+                engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "typewriter-voice")
+            } else {
+                val file = File(context.cacheDir, "voice_fx.wav")
+                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String?) {}
+                    override fun onDone(id: String?) { if (id == "typewriter-voice-fx") playVoiceFile(file) }
+                    @Deprecated("deprecated") override fun onError(id: String?) {}
+                })
+                val ok = engine.synthesizeToFile(text, null, file, "typewriter-voice-fx")
+                if (ok != TextToSpeech.SUCCESS) engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "typewriter-voice")
+            }
         } catch (_: Exception) {}
     }
-    DisposableEffect(ambience) {
+    DisposableEffect(musicStyle) {
         var player: MediaPlayer? = null
-        if (ambience) { try { val afd = context.assets.openFd("audio/sea_piano.ogg"); player = MediaPlayer().apply { setDataSource(afd.fileDescriptor, afd.startOffset, afd.length); isLooping = true; setVolume(0.35f, 0.35f); prepare(); start() } } catch (_: Exception) {} }
+        val asset = when (musicStyle) { 0 -> "audio/sea_piano.ogg"; 1 -> "audio/oud_night.ogg"; 2 -> "audio/rain.ogg"; 3 -> "audio/strings_sad.ogg"; else -> null }
+        if (asset != null) { try { val afd = context.assets.openFd(asset); player = MediaPlayer().apply { setDataSource(afd.fileDescriptor, afd.startOffset, afd.length); isLooping = true; setVolume(0.35f, 0.35f); prepare(); start() } } catch (_: Exception) {} }
         onDispose { try { player?.stop(); player?.release() } catch (_: Exception) {} }
     }
     val focusRequester = remember { FocusRequester() }
@@ -370,6 +422,26 @@ fun TypewriterApp(context: Context) {
     var sigStyle by remember { mutableIntStateOf(prefs.getInt("sigStyle", 0)) }
     var sigVersion by remember { mutableIntStateOf(0) }
     var showSigPad by remember { mutableStateOf(false) }
+    var sigSize by remember { mutableFloatStateOf(prefs.getFloat("sigSize", 0.56f)) }
+    var sigOpacity by remember { mutableFloatStateOf(prefs.getFloat("sigOpacity", 1f)) }
+    var sigPos by remember { mutableIntStateOf(prefs.getInt("sigPos", 1)) }
+    var sigAtEnd by remember { mutableStateOf(prefs.getBoolean("sigAtEnd", true)) }
+    var sigName by remember { mutableStateOf(prefs.getString("sigName", "") ?: "") }
+    val sigImagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            try {
+                val input = context.contentResolver.openInputStream(uri)
+                val bmp = BitmapFactory.decodeStream(input)
+                input?.close()
+                if (bmp != null) {
+                    val scaled = Bitmap.createScaledBitmap(bmp, 1200, (1200f * bmp.height / bmp.width).toInt().coerceIn(120, 900), true)
+                    signatureFile(context).outputStream().use { scaled.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                    sigVersion++; signed = true
+                    Toast.makeText(context, t("حُفظت صورة توقيعك", "Signature image saved"), Toast.LENGTH_SHORT).show()
+                }
+            } catch (_: Exception) {}
+        }
+    }
     val sigBitmap = remember(sigVersion) { loadSignatureBitmap(context)?.asImageBitmap() }
     var immersive by remember { mutableStateOf(false) }
 
@@ -396,7 +468,7 @@ fun TypewriterApp(context: Context) {
         lamp = l
         prefs.edit().putBoolean("lampOn", l.on).putFloat("lampInt", l.intensity).putFloat("lampSpread2", l.spread).putFloat("lampReach", l.reach).apply()
     }
-    fun stopRun() { job?.cancel(); job = null; playing = false; countdown = null; try { ttsRef[0]?.stop() } catch (_: Exception) {} }
+    fun stopRun() { job?.cancel(); job = null; playing = false; countdown = null; try { ttsRef[0]?.stop() } catch (_: Exception) {}; try { voicePlayerRef[0]?.stop() } catch (_: Exception) {} }
     fun startRun() {
         if (draft.isBlank()) return
         job?.cancel()
@@ -486,7 +558,8 @@ fun TypewriterApp(context: Context) {
                             onBackup = { backupNotes(context, notes) })
                     } else {
                         Stage(
-                            body = body, arabic = arabic, typeface = activeTypeface, fsSp = (fontSizes[fsize.coerceIn(0, fontSizes.size - 1)] * (if (immersive) 1.15f else 1f)).toInt(), immersive = immersive,
+                            body = body, arabic = arabic, typeface = activeTypeface, fsSp = (fsize.coerceIn(10, 40) * (if (immersive) 1.15f else 1f)).toInt(), immersive = immersive,
+                            textShadow = textShadow, textStretch = textStretch, writeMode = writeMode, sigSize = sigSize, sigOpacity = sigOpacity, sigPos = sigPos, sigAtEnd = sigAtEnd,
                             ink = inkColors[ink.coerceIn(0, inkColors.size - 1)], power = power, jitter = jitter, lineMul = lineGap, runRaise = runRaise, paperColor = paperColors[paper.coerceIn(0, paperColors.size - 1)],
                             lamp = lamp, playing = playing, countdown = countdown, signed = signed, onSign = { signed = !signed }, sigBitmap = sigBitmap, sigStyle = sigStyle, sigVersion = sigVersion,
                             onTap = { if (immersive) immersive = false else if (!playing) { focusRequester.requestFocus(); keyboard?.show() } },
@@ -509,25 +582,30 @@ fun TypewriterApp(context: Context) {
                                 bgOn, { bgOn = it; prefs.edit().putBoolean("bgOn", it).apply() },
                                 runRaise, { runRaise = it; prefs.edit().putFloat("runRaise", it).apply() }, t, onTemplate = { tpl ->
                                     when (tpl) {
-                                        0 -> { paper = 4; ink = 6; fsize = 5 }
-                                        1 -> { paper = 0; ink = 0; fsize = 4 }
-                                        2 -> { paper = 1; ink = 2; fsize = 4 }
-                                        else -> { paper = 5; ink = 5; fsize = 5 }
+                                        0 -> { paper = 4; ink = 6; fsize = 28 }
+                                        1 -> { paper = 0; ink = 0; fsize = 24 }
+                                        2 -> { paper = 1; ink = 2; fsize = 24 }
+                                        else -> { paper = 5; ink = 5; fsize = 28 }
                                     }
                                     prefs.edit().putInt("paper", paper).putInt("ink", ink).putInt("fsize", fsize).apply()
-                                }, bgStyle, { bgStyle = it; bgOn = true; prefs.edit().putInt("bgStyle", it).putBoolean("bgOn", true).apply() }, sigStyle, { sigStyle = it; signed = true; prefs.edit().putInt("sigStyle", it).apply() }, { showSigPad = true })
+                                }, bgStyle, { bgStyle = it; bgOn = true; prefs.edit().putInt("bgStyle", it).putBoolean("bgOn", true).apply() }, sigStyle, { sigStyle = it; signed = true; prefs.edit().putInt("sigStyle", it).apply() }, { showSigPad = true },
+                                writeMode, { writeMode = it; prefs.edit().putInt("writeMode", it).apply() },
+                                sigSize, { sigSize = it; signed = true; prefs.edit().putFloat("sigSize", it).apply() },
+                                sigOpacity, { sigOpacity = it; signed = true; prefs.edit().putFloat("sigOpacity", it).apply() },
+                                sigPos, { sigPos = it; signed = true; prefs.edit().putInt("sigPos", it).apply() },
+                                sigAtEnd, { sigAtEnd = it; prefs.edit().putBoolean("sigAtEnd", it).apply() })
                             Tool.Fonts -> FontsPanel(fonts, arabic, font, { selectFont(it) }, fontsTick, downloadingFonts, fsize, { fsize = it; prefs.edit().putInt("fsize", it).apply() },
-                                lineGap, { lineGap = it; prefs.edit().putFloat("lineGap", it).apply() }, t)
+                                lineGap, { lineGap = it; prefs.edit().putFloat("lineGap", it).apply() }, t, textShadow, { textShadow = it; prefs.edit().putFloat("textShadow", it).apply() }, textStretch, { textStretch = it; prefs.edit().putFloat("textStretch", it).apply() })
                             Tool.Run -> RunPanel(draft, { if (it.length <= MAX_CHARS) draft = it }, speed, { speed = it; prefs.edit().putFloat("speed", it).apply() },
                                 timerSec, { timerSec = it; prefs.edit().putInt("timerSec", it).apply() },
                                 clearFirst, { clearFirst = it; prefs.edit().putBoolean("clearFirst", it).apply() },
                                 playing, countdown, onRun = { startRun() }, onStop = { stopRun() }, t = t, exporting = exporting,
                                 onSpeak = { speakText(draft) },
                                 onExportVideo = {
-                                    if (!exporting && draft.isNotBlank()) { exporting = true; scope.launch { exportVideo(context, draft, activeTypeface, paperColors[paper.coerceIn(0, paperColors.size - 1)], inkColors[ink.coerceIn(0, inkColors.size - 1)], speed, signed, sigStyle); exporting = false } }
+                                    if (!exporting && draft.isNotBlank()) { exporting = true; scope.launch { exportVideo(context, draft, activeTypeface, paperColors[paper.coerceIn(0, paperColors.size - 1)], inkColors[ink.coerceIn(0, inkColors.size - 1)], speed, signed, sigStyle, writeMode, textShadow, textStretch, sigSize, sigOpacity, sigPos); exporting = false } }
                                 })
                             Tool.Lamp -> LampPanel(lamp, ::setLamp, arabic)
-                            Tool.Settings -> SettingsPanel(sounds, { sounds = it; prefs.edit().putBoolean("sounds", it).apply() }, arabic, { arabic = it; prefs.edit().putBoolean("arabic", it).apply() }, t, ambience, { ambience = it; prefs.edit().putBoolean("ambience", it).apply() }, voiceOn, { voiceOn = it; prefs.edit().putBoolean("voiceOn", it).apply() }, voiceRate, { voiceRate = it; prefs.edit().putFloat("voiceRate", it).apply() }, voicePitch, { voicePitch = it; prefs.edit().putFloat("voicePitch", it).apply() })
+                            Tool.Settings -> SettingsPanel(sounds, { sounds = it; prefs.edit().putBoolean("sounds", it).apply() }, arabic, { arabic = it; prefs.edit().putBoolean("arabic", it).apply() }, t, musicStyle, { musicStyle = it; prefs.edit().putInt("musicStyle", it).apply() }, voiceOn, { voiceOn = it; prefs.edit().putBoolean("voiceOn", it).apply() }, voiceRate, { voiceRate = it; prefs.edit().putFloat("voiceRate", it).apply() }, voicePitch, { voicePitch = it; prefs.edit().putFloat("voicePitch", it).apply() }, voiceEffect, { voiceEffect = it; prefs.edit().putInt("voiceEffect", it).apply() })
                             else -> {}
                         }
                     }
@@ -545,7 +623,16 @@ fun TypewriterApp(context: Context) {
                     onResetDefault = {
                         try { signatureFile(context).delete() } catch (_: Exception) {}
                         sigVersion++; signed = true; showSigPad = false
-                        Toast.makeText(context, t("عاد توقيع إرث الحروف الافتراضي", "Default signature restored"), Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, t("عاد التوقيع الافتراضي", "Default signature restored"), Toast.LENGTH_SHORT).show()
+                    },
+                    onPickImage = { showSigPad = false; sigImagePicker.launch("image/*") },
+                    sigName = sigName,
+                    onSaveName = { name ->
+                        if (saveSignatureFromName(context, name, activeTypeface)) {
+                            sigName = name; prefs.edit().putString("sigName", name).apply()
+                            sigVersion++; signed = true; showSigPad = false
+                            Toast.makeText(context, t("حُفظ توقيعك", "Your signature was saved"), Toast.LENGTH_SHORT).show()
+                        } else Toast.makeText(context, t("اكتب اسمك أولاً", "Write your name first"), Toast.LENGTH_SHORT).show()
                     },
                     onSave = { strokes, wPx, hPx ->
                         if (saveSignatureBitmap(context, strokes, wPx, hPx)) {
@@ -659,11 +746,13 @@ private fun applyArabicFace(text: CharSequence, tf: Typeface): CharSequence {
     return sp
 }
 
-private fun buildLayout(text: CharSequence, tf: Typeface, sizePx: Float, width: Int, color: Int, alpha: Float, jitter: Float = 0f, lineMul: Float = 1.55f): StaticLayout {
+private fun buildLayout(text: CharSequence, tf: Typeface, sizePx: Float, width: Int, color: Int, alpha: Float, jitter: Float = 0f, lineMul: Float = 1.55f, shadow: Float = 0f, stretch: Float = 1f): StaticLayout {
     val styled = applyArabicFace(if (jitter > 0.02f && text.isNotEmpty()) inkSpanned(text, jitter, sizePx) else text, tf)
     val p = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = tf; textSize = sizePx; this.color = color
         this.alpha = (255 * alpha).toInt().coerceIn(70, 255)
+        textScaleX = stretch.coerceIn(0.7f, 1.8f)
+        if (shadow > 0.01f) setShadowLayer(sizePx * 0.22f * shadow, sizePx * 0.06f * shadow, sizePx * 0.10f * shadow, 0xAA000000.toInt())
     }
     return StaticLayout.Builder.obtain(styled, 0, styled.length, p, width)
         .setAlignment(Layout.Alignment.ALIGN_NORMAL).setLineSpacing(0f, lineMul).setIncludePad(false).build()
@@ -672,7 +761,7 @@ private fun buildLayout(text: CharSequence, tf: Typeface, sizePx: Float, width: 
 @Composable
 private fun Stage(
     body: String, arabic: Boolean, typeface: Typeface, fsSp: Int, ink: Color, power: Float, jitter: Float, lineMul: Float, runRaise: Float, paperColor: Color,
-    lamp: Lamp, playing: Boolean, countdown: Int?, signed: Boolean, onSign: () -> Unit, immersive: Boolean, onTap: () -> Unit, onLongPress: () -> Unit, t: (String, String) -> String, sigBitmap: ImageBitmap? = null, sigStyle: Int = 0, sigVersion: Int = 0
+    lamp: Lamp, playing: Boolean, countdown: Int?, signed: Boolean, onSign: () -> Unit, immersive: Boolean, onTap: () -> Unit, onLongPress: () -> Unit, t: (String, String) -> String, sigBitmap: ImageBitmap? = null, sigStyle: Int = 0, sigVersion: Int = 0, textShadow: Float = 0f, textStretch: Float = 1f, writeMode: Int = 0, sigSize: Float = 0.56f, sigOpacity: Float = 1f, sigPos: Int = 1, sigAtEnd: Boolean = true
 ) {
     val density = LocalDensity.current
     val tap by rememberUpdatedState(onTap)
@@ -681,8 +770,8 @@ private fun Stage(
     val defaultSig = ImageBitmap.imageResource(R.drawable.signature)
     val sigBmp = sigBitmap ?: defaultSig
     val reveal = remember { Animatable(if (signed) 1f else 0f) }
-    LaunchedEffect(signed, sigStyle, sigVersion) {
-        if (signed) {
+    LaunchedEffect(signed, sigStyle, sigVersion, playing, sigAtEnd) {
+        if (signed && !(sigAtEnd && playing)) {
             reveal.snapTo(0f)
             val dur = when (sigStyle) { 2 -> 650; 1 -> 1400; 3 -> 1100; else -> 1900 }
             val ease = if (sigStyle == 2) CubicBezierEasing(0.34f, 1.4f, 0.64f, 1f) else LinearOutSlowInEasing
@@ -701,7 +790,7 @@ private fun Stage(
         val textW = (wPx - 2 * marginPx).toInt().coerceAtLeast(60)
         val sizePx = with(density) { fsSp.sp.toPx() }
         val inkArgb = ink.scale(0.7f).toArgb()
-        val layout = remember(body, typeface, sizePx, textW, inkArgb, power, jitter, lineMul) { buildLayout(body, typeface, sizePx, textW, inkArgb, power, jitter, lineMul) }
+        val layout = remember(body, typeface, sizePx, textW, inkArgb, power, jitter, lineMul, textShadow, textStretch) { buildLayout(body, typeface, sizePx, textW, inkArgb, power, jitter, lineMul, textShadow, textStretch) }
         val hint = t("اضغط هنا وابدأ الكتابة…", "Tap here and start typing…")
         val hintLayout = remember(hint, typeface, sizePx, textW, inkArgb, lineMul) { buildLayout(hint, typeface, sizePx, textW, inkArgb, 0.55f, 0f, lineMul) }
 
@@ -723,7 +812,7 @@ private fun Stage(
 
         // page full -> the rail / carriage / type-bar slide to the middle of the screen; the text stays right above it
         val padPx = with(density) { 18.dp.toPx() }
-        val sigGapPx = if (signed) wPx * 0.56f * sigBmp.height / sigBmp.width + with(density) { 26.dp.toPx() } else 0f
+        val sigGapPx = if (signed) wPx * sigSize * sigBmp.height / sigBmp.width + with(density) { 40.dp.toPx() } else 0f
         val fullPaperH = constraints.maxHeight.toFloat() - with(density) { (66 + (if (immersive) 0 else 46)).dp.toPx() }
         val pageFull = body.isNotEmpty() && layout.height > fullPaperH - padPx - sigGapPx - fullPaperH * 0.10f
         val lowerW by animateFloatAsState(if (pageFull && !immersive) 1f else 0.001f, tween(500), label = "lowerW")
@@ -768,30 +857,46 @@ private fun Stage(
                         if (i % 9 == 0) drawCircle(Color(0x18FFFFFF), 0.7.dp.toPx(), Offset(w - x, y))
                     }
                     val shown = if (body.isEmpty()) hintLayout else layout
-                    val sigW = w * 0.56f
+                    val sigW = w * sigSize.coerceIn(0.2f, 0.9f)
                     val sigH = sigW * sigBmp.height / sigBmp.width
-                    val sigGap = if (signed) sigH + 26.dp.toPx() else 0f
+                    val sigGap = if (signed) sigH + 40.dp.toPx() else 0f
+                    val textTop = h - 34.dp.toPx() - sigGap - shown.height
                     drawIntoCanvas { c ->
                         val nc = c.nativeCanvas
                         nc.save()
-                        nc.translate(marginPx, h - 18.dp.toPx() - sigGap - shown.height)
+                        nc.translate(marginPx, textTop)
                         shown.draw(nc)
                         nc.restore()
                     }
-                    if (signed) {
-                        val left = (w - sigW) / 2f; val top = h - 18.dp.toPx() - sigH
+                    if (writeMode == 1 && body.isNotEmpty()) {
+                        // a pen that writes: nib at the current writing point, body leaning back
+                        val tipX = cx.value
+                        val tipY = textTop + shown.getLineBottom(shown.lineCount - 1).toFloat()
+                        withTransform({ rotate(-32f, Offset(tipX, tipY)) }) {
+                            val pw = 17.dp.toPx(); val ph = 150.dp.toPx()
+                            drawRoundRect(Brush.verticalGradient(listOf(Color(0xFF3A2A1C), Color(0xFF17110C))), Offset(tipX - pw / 2, tipY - ph), Size(pw, ph * 0.78f), CornerRadius(pw / 2))
+                            drawRect(Color(0xFFE7C873), Offset(tipX - pw / 2, tipY - ph * 0.24f), Size(pw, 5.dp.toPx()))
+                            val nib = Path().apply { moveTo(tipX - pw * 0.42f, tipY - ph * 0.22f); lineTo(tipX + pw * 0.42f, tipY - ph * 0.22f); lineTo(tipX, tipY); close() }
+                            drawPath(nib, Brush.verticalGradient(listOf(Color(0xFFF0D6A0), Color(0xFFB8862B))))
+                            drawLine(Color(0xFF6A4A1E), Offset(tipX, tipY - ph * 0.20f), Offset(tipX, tipY - 4f), strokeWidth = 2f)
+                        }
+                        drawCircle(ink.scale(0.8f), 3.dp.toPx(), Offset(tipX, tipY))
+                    }
+                    if (signed && !(sigAtEnd && playing)) {
+                        val left = when (sigPos) { 0 -> marginPx; 2 -> w - marginPx - sigW; else -> (w - sigW) / 2f }
+                        val top = h - 30.dp.toPx() - sigH
                         val r = reveal.value.coerceIn(0f, 1f)
                         fun drawSig(alpha: Float = 1f, dy: Float = 0f, tint: Color = ink.scale(0.8f)) {
                             drawImage(sigBmp, dstOffset = androidx.compose.ui.unit.IntOffset(left.toInt(), (top + dy).toInt()),
                                 dstSize = androidx.compose.ui.unit.IntSize(sigW.toInt(), sigH.toInt()),
-                                alpha = alpha.coerceIn(0f, 1f),
+                                alpha = (alpha * sigOpacity).coerceIn(0f, 1f),
                                 colorFilter = ColorFilter.tint(tint), filterQuality = FilterQuality.High)
                         }
                         when (sigStyle) {
                             1 -> drawSig(alpha = r) // fade in
                             2 -> { // stamp: drops in oversized and settles
                                 val sc = 1.55f - 0.55f * r
-                                withTransform({ scale(sc, sc, Offset(w / 2f, top + sigH / 2f)) }) { drawSig(alpha = (r * 1.6f).coerceAtMost(1f)) }
+                                withTransform({ scale(sc, sc, Offset(left + sigW / 2f, top + sigH / 2f)) }) { drawSig(alpha = (r * 1.6f).coerceAtMost(1f)) }
                             }
                             3 -> drawSig(alpha = r, dy = (1f - r) * 46.dp.toPx()) // rises from below
                             4 -> { // golden glow while it writes itself
@@ -811,14 +916,15 @@ private fun Stage(
                     drawRect(Color(0xFFD9412F).copy(alpha = blink), Offset(cx.value - 6.dp.toPx(), size.height - 8.dp.toPx()), Size(12.dp.toPx(), 2.dp.toPx()))
                 }
                 if (countdown != null) {
-                    Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Column(Modifier.align(Alignment.Center).clip(RoundedCornerShape(28.dp)).background(Color(0xB3100D0A)).padding(horizontal = 44.dp, vertical = 22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(t("تبدأ الكتابة بعد", "Typing starts in"), color = Color(0xCCF2E3C2), fontSize = 14.sp)
                         Text("$countdown", color = Color(0xFFF2E3C2), fontSize = 84.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Light)
                     }
                 }
             }
-            // rail, carriage, LEDs and the type-bar head
-            Canvas(Modifier.fillMaxWidth().height(66.dp)) {
+            // rail, carriage, LEDs and the type-bar head (hidden in pen mode)
+            if (writeMode == 1) Spacer(Modifier.fillMaxWidth().height(66.dp))
+            else Canvas(Modifier.fillMaxWidth().height(66.dp)) {
                 val x = cx.value
                 val tubeY = 44.dp.toPx(); val th = 16.dp.toPx()
                 drawRect(Brush.verticalGradient(listOf(Color(0xFF08090A), Color(0xFF41464A), Color(0xFF0A0B0C)), startY = tubeY - th / 2, endY = tubeY + th / 2),
@@ -961,7 +1067,15 @@ private val sliderColors @Composable get() = SliderDefaults.colors(
 @Composable
 private fun LookPanel(paper: Int, onPaper: (Int) -> Unit, ink: Int, onInk: (Int) -> Unit, power: Float, onPower: (Float) -> Unit,
                       jitter: Float, onJitter: (Float) -> Unit, bgOn: Boolean, onBg: (Boolean) -> Unit,
-                      runRaise: Float, onRunRaise: (Float) -> Unit, t: (String, String) -> String, onTemplate: (Int) -> Unit = {}, bgStyle: Int = 0, onBgStyle: (Int) -> Unit = {}, sigStyle: Int = 0, onSigStyle: (Int) -> Unit = {}, onDrawSignature: () -> Unit = {}) {
+                      runRaise: Float, onRunRaise: (Float) -> Unit, t: (String, String) -> String, onTemplate: (Int) -> Unit = {}, bgStyle: Int = 0, onBgStyle: (Int) -> Unit = {}, sigStyle: Int = 0, onSigStyle: (Int) -> Unit = {}, onDrawSignature: () -> Unit = {},
+                      writeMode: Int = 0, onWriteMode: (Int) -> Unit = {}, sigSize: Float = 0.56f, onSigSize: (Float) -> Unit = {},
+                      sigOpacity: Float = 1f, onSigOpacity: (Float) -> Unit = {}, sigPos: Int = 1, onSigPos: (Int) -> Unit = {},
+                      sigAtEnd: Boolean = true, onSigAtEnd: (Boolean) -> Unit = {}) {
+    PanelLabel(t("أسلوب الكتابة", "WRITING STYLE"))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Chip(writeMode == 0, { onWriteMode(0) }) { Text(t("آلة كاتبة", "Typewriter"), color = Color(0xFFF1E2C8), fontSize = 13.sp) }
+        Chip(writeMode == 1, { onWriteMode(1) }) { Text(t("قلم يكتب", "Writing pen"), color = Color(0xFFF1E2C8), fontSize = 13.sp) }
+    }
     PanelLabel(t("قوالب جاهزة", "READY TEMPLATES"))
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         listOf(t("بحر ليلي", "Night sea"), t("رسالة كلاسيكية", "Classic letter"), t("حنين قديم", "Old nostalgia"), t("وردي حالم", "Dreamy rose")).forEachIndexed { i, name ->
@@ -976,7 +1090,7 @@ private fun LookPanel(paper: Int, onPaper: (Int) -> Unit, ink: Int, onInk: (Int)
     }
     PanelLabel(t("التوقيع — نمط الظهور", "SIGNATURE — APPEARANCE"))
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf(t("كتابة إرث الحروف", "Erth writing"), t("تلاشي", "Fade"), t("ختم", "Stamp"), t("صعود", "Rise"), t("توهج ذهبي", "Golden glow"), t("كتابة يسار", "Left writing")).forEachIndexed { i, name ->
+        listOf(t("كتابة من اليمين", "Right-to-left writing"), t("تلاشي تدريجي", "Fade in"), t("ختم نازل", "Stamp drop"), t("صعود من الأسفل", "Rise up"), t("توهج ذهبي", "Golden glow"), t("كتابة من اليسار", "Left-to-right writing")).forEachIndexed { i, name ->
             Chip(sigStyle == i, { onSigStyle(i) }) { Text(name, color = Color(0xFFF1E2C8), fontSize = 13.sp) }
         }
     }
@@ -985,8 +1099,22 @@ private fun LookPanel(paper: Int, onPaper: (Int) -> Unit, ink: Int, onInk: (Int)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Default.Edit, null, tint = Color(0xFFE8C18D), modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(8.dp))
-            Text(t("ارسم توقيعك الخاص", "Draw your own signature"), color = Color(0xFFF1E2C8), fontSize = 13.sp)
+            Text(t("توقيعك: ارسم أو صورة أو اكتب اسمك", "Your signature: draw, image or name"), color = Color(0xFFF1E2C8), fontSize = 13.sp)
         }
+    }
+    PanelLabel(t("حجم التوقيع  ", "SIGNATURE SIZE  ") + "${Math.round(sigSize * 100)}%")
+    Slider(value = sigSize, onValueChange = onSigSize, valueRange = 0.25f..0.9f, colors = sliderColors)
+    PanelLabel(t("شفافية التوقيع  ", "SIGNATURE OPACITY  ") + "${Math.round(sigOpacity * 100)}%")
+    Slider(value = sigOpacity, onValueChange = onSigOpacity, valueRange = 0.2f..1f, colors = sliderColors)
+    PanelLabel(t("موضع التوقيع", "SIGNATURE POSITION"))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf(t("يسار", "Left"), t("وسط", "Center"), t("يمين", "Right")).forEachIndexed { i, name ->
+            Chip(sigPos == i, { onSigPos(i) }) { Text(name, color = Color(0xFFF1E2C8), fontSize = 13.sp) }
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(t("يظهر التوقيع في آخر النص بعد انتهاء الكتابة", "Signature appears at the end, after typing finishes"), color = Color(0xFFD9C7A8), fontSize = 12.sp, modifier = Modifier.weight(1f))
+        Switch(checked = sigAtEnd, onCheckedChange = onSigAtEnd, colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFFF0D6B2), checkedTrackColor = Color(0xFF8A5735)))
     }
     PanelLabel(t("خامة الورق", "PAPER"))
     val names = listOf(t("عاجي", "Ivory"), t("قديم", "Aged"), t("قطني", "Cotton"), t("أخضر", "Sage"), t("ليلي", "Night"), t("وردي", "Rose"))
@@ -1020,7 +1148,7 @@ private fun LookPanel(paper: Int, onPaper: (Int) -> Unit, ink: Int, onInk: (Int)
 
 @Composable
 @Suppress("UNUSED_PARAMETER")
-private fun FontsPanel(fonts: List<FontStyle>, arabic: Boolean, font: Int, onFont: (Int) -> Unit, tick: Int, downloading: Set<Int>, fsize: Int, onFsize: (Int) -> Unit, lineGap: Float, onLineGap: (Float) -> Unit, t: (String, String) -> String) {
+private fun FontsPanel(fonts: List<FontStyle>, arabic: Boolean, font: Int, onFont: (Int) -> Unit, tick: Int, downloading: Set<Int>, fsize: Int, onFsize: (Int) -> Unit, lineGap: Float, onLineGap: (Float) -> Unit, t: (String, String) -> String, textShadow: Float = 0f, onTextShadow: (Float) -> Unit = {}, textStretch: Float = 1f, onTextStretch: (Float) -> Unit = {}) {
     fontGroups.forEachIndexed { g, (gAr, gEn) ->
         val ids = fonts.indices.filter { fonts[it].remoteFile != null && fonts[it].group == g }
         if (ids.isEmpty()) return@forEachIndexed
@@ -1051,10 +1179,12 @@ private fun FontsPanel(fonts: List<FontStyle>, arabic: Boolean, font: Int, onFon
             }
         }
     }
-    PanelLabel(t("حجم الخط", "FONT SIZE"))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        fontSizes.forEachIndexed { i, sz -> Chip(fsize == i, { onFsize(i) }) { Text("$sz", color = Color(0xFFF1E2C8), fontSize = 14.sp) } }
-    }
+    PanelLabel(t("حجم الخط  ", "FONT SIZE  ") + "$fsize")
+    Slider(value = fsize.toFloat(), onValueChange = { onFsize(Math.round(it).coerceIn(10, 40)) }, valueRange = 10f..40f, steps = 29, colors = sliderColors)
+    PanelLabel(t("ظل الخط  ", "FONT SHADOW  ") + "${Math.round(textShadow * 100)}%")
+    Slider(value = textShadow, onValueChange = onTextShadow, valueRange = 0f..1f, colors = sliderColors)
+    PanelLabel(t("تمدد الخط  ", "FONT STRETCH  ") + String.format(java.util.Locale.US, "%.2f", textStretch))
+    Slider(value = textStretch, onValueChange = onTextStretch, valueRange = 0.7f..1.8f, colors = sliderColors)
     PanelLabel(t("تباعد الأسطر  ", "LINE SPACING  ") + String.format(java.util.Locale.US, "%.2f", lineGap))
     Slider(value = lineGap, onValueChange = { onLineGap((Math.round(it * 20f) / 20f)) }, valueRange = 0.9f..3f, colors = sliderColors)
     Text(t("الثلث والديواني والمحقق والريحاني والإجازة والطغراء والمغربي لا تتوفر لها خطوط مجانية جاهزة: ضع ملف ‎.ttf/.otf‎ لديك في assets/fonts وسيظهر هنا", "True Thuluth, Diwani, Muhaqqaq, Rayhani, Ijaza, Tughra and Maghribi have no free ready fonts: put your own .ttf/.otf in assets/fonts"),
@@ -1066,11 +1196,6 @@ private fun RunPanel(
     draft: String, onDraft: (String) -> Unit, speed: Float, onSpeed: (Float) -> Unit, timerSec: Int, onTimer: (Int) -> Unit,
     clearFirst: Boolean, onClearFirst: (Boolean) -> Unit, playing: Boolean, countdown: Int?, onRun: () -> Unit, onStop: () -> Unit, t: (String, String) -> String, onExportVideo: () -> Unit = {}, exporting: Boolean = false, onSpeak: () -> Unit = {}
 ) {
-    val clipboard = LocalClipboardManager.current
-    PanelLabel(t("نصوص جاهزة", "READY TEXTS"))
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        readyTexts.forEach { (label, text) -> Chip(draft == text, { onDraft(text) }) { Text(label, color = Color(0xFFF1E2C8), fontSize = 13.sp) } }
-    }
     PanelLabel(t("نص للتنفيذ", "TEXT TO TYPE"))
     BasicTextField(value = draft, onValueChange = onDraft, maxLines = 5,
         modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp, max = 120.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF2A2623)).padding(10.dp),
@@ -1078,7 +1203,7 @@ private fun RunPanel(
         decorationBox = { inner -> if (draft.isEmpty()) Text(t("اكتب النص هنا ثم اضغط تنفيذ…", "Write here, then press Run…"), color = Color(0xFF9B7B59), fontSize = 14.sp); inner() })
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(t("السرعة", "SPEED"), color = Color(0xFFB99A78), fontSize = 11.sp)
-        Slider(value = speed, onValueChange = onSpeed, valueRange = 2f..40f, modifier = Modifier.weight(1f).padding(horizontal = 8.dp), colors = sliderColors)
+        Slider(value = speed, onValueChange = { onSpeed(Math.round(it).toFloat().coerceIn(1f, 60f)) }, valueRange = 1f..60f, steps = 58, modifier = Modifier.weight(1f).padding(horizontal = 8.dp), colors = sliderColors)
         Text(t("${speed.toInt()} حرف/ث", "${speed.toInt()} cps"), color = Color(0xFFB99A78), fontSize = 11.sp)
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1159,7 +1284,7 @@ private fun LampPanel(lamp: Lamp, onLamp: (Lamp) -> Unit, arabic: Boolean) {
 }
 
 @Composable
-private fun SettingsPanel(sounds: Boolean, onSounds: (Boolean) -> Unit, arabic: Boolean, onArabic: (Boolean) -> Unit, t: (String, String) -> String, ambience: Boolean = false, onAmbience: (Boolean) -> Unit = {}, voiceOn: Boolean = false, onVoiceOn: (Boolean) -> Unit = {}, voiceRate: Float = 0.82f, onVoiceRate: (Float) -> Unit = {}, voicePitch: Float = 0.78f, onVoicePitch: (Float) -> Unit = {}) {
+private fun SettingsPanel(sounds: Boolean, onSounds: (Boolean) -> Unit, arabic: Boolean, onArabic: (Boolean) -> Unit, t: (String, String) -> String, musicStyle: Int = -1, onMusicStyle: (Int) -> Unit = {}, voiceOn: Boolean = false, onVoiceOn: (Boolean) -> Unit = {}, voiceRate: Float = 0.82f, onVoiceRate: (Float) -> Unit = {}, voicePitch: Float = 0.72f, onVoicePitch: (Float) -> Unit = {}, voiceEffect: Int = 1, onVoiceEffect: (Int) -> Unit = {}) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(t("أصوات المفاتيح", "KEY SOUNDS"), color = Color(0xFFE9D6B7), fontWeight = FontWeight.Medium)
@@ -1167,12 +1292,11 @@ private fun SettingsPanel(sounds: Boolean, onSounds: (Boolean) -> Unit, arabic: 
         }
         Switch(checked = sounds, onCheckedChange = onSounds, colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFFF0D6B2), checkedTrackColor = Color(0xFF8A5735)))
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(t("موسيقى وأمواج", "PIANO & SEA"), color = Color(0xFFE9D6B7), fontWeight = FontWeight.Medium)
-            Text(t("بيانو حزين وصوت بحر في الخلفية", "Sad piano and sea ambience"), color = Color(0xFFB99A78), fontSize = 11.sp)
+    PanelLabel(t("الموسيقى الخلفية", "BACKGROUND MUSIC"))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf(t("بدون", "Off"), t("بيانو وبحر", "Piano & sea"), t("عود ليلي", "Night oud"), t("مطر", "Rain"), t("وتريات حزينة", "Sad strings")).forEachIndexed { i, name ->
+            Chip(musicStyle == i - 1, { onMusicStyle(i - 1) }) { Text(name, color = Color(0xFFF1E2C8), fontSize = 13.sp) }
         }
-        Switch(checked = ambience, onCheckedChange = onAmbience, colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFFF0D6B2), checkedTrackColor = Color(0xFF8A5735)))
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
@@ -1183,14 +1307,20 @@ private fun SettingsPanel(sounds: Boolean, onSounds: (Boolean) -> Unit, arabic: 
     }
     PanelLabel(t("سرعة الصوت", "VOICE SPEED"))
     Slider(value = voiceRate, onValueChange = onVoiceRate, valueRange = 0.5f..1.4f, colors = sliderColors)
-    PanelLabel(t("عمق الصوت", "VOICE DEPTH"))
-    Slider(value = voicePitch, onValueChange = onVoicePitch, valueRange = 0.5f..1.4f, colors = sliderColors)
+    PanelLabel(t("عمق الصوت الذكوري", "MALE VOICE DEPTH"))
+    Slider(value = voicePitch, onValueChange = onVoicePitch, valueRange = 0.4f..1.4f, colors = sliderColors)
+    PanelLabel(t("مؤثرات الصوت", "VOICE EFFECTS"))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf(t("بدون", "None"), t("صدى", "Echo"), t("قاعة واسعة", "Hall"), t("عميق جداً", "Very deep"), t("سينمائي", "Cinematic")).forEachIndexed { i, name ->
+            Chip(voiceEffect == i, { onVoiceEffect(i) }) { Text(name, color = Color(0xFFF1E2C8), fontSize = 13.sp) }
+        }
+    }
     PanelLabel(t("اللغة", "LANGUAGE"))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Chip(arabic, { onArabic(true) }) { Text("العربية", color = Color(0xFFF1E2C8)) }
         Chip(!arabic, { onArabic(false) }) { Text("English", color = Color(0xFFF1E2C8)) }
     }
-    Text("TYPEWRITER STUDIO  •  VERSION 1.9.1", color = Color(0xFF9B7B59), fontSize = 9.sp, letterSpacing = 1.5.sp, modifier = Modifier.padding(top = 14.dp))
+    Text("TYPEWRITER STUDIO  •  VERSION 2.0.0", color = Color(0xFF9B7B59), fontSize = 9.sp, letterSpacing = 1.5.sp, modifier = Modifier.padding(top = 14.dp))
 }
 
 private fun typeFeedback(old: String, new: String) {
@@ -1243,9 +1373,34 @@ private fun saveSignatureBitmap(context: Context, strokes: List<List<Offset>>, w
     } catch (_: Exception) { false }
 }
 
+private fun saveSignatureFromName(context: Context, name: String, tf: Typeface): Boolean {
+    val clean = name.trim()
+    if (clean.isEmpty()) return false
+    return try {
+        val bmp = Bitmap.createBitmap(1200, 420, Bitmap.Config.ARGB_8888)
+        val cv = AndroidCanvas(bmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.BLACK; typeface = tf; textAlign = Paint.Align.CENTER
+        }
+        var size = 240f
+        paint.textSize = size
+        while (paint.measureText(clean) > 1050f && size > 60f) { size -= 10f; paint.textSize = size }
+        val fm = paint.fontMetrics
+        cv.drawText(clean, 600f, 200f - (fm.ascent + fm.descent) / 2f, paint)
+        val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = android.graphics.Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 8f; strokeCap = Paint.Cap.ROUND }
+        val path = android.graphics.Path()
+        path.moveTo(330f, 330f); path.cubicTo(500f, 285f, 700f, 375f, 870f, 325f)
+        cv.drawPath(path, line)
+        signatureFile(context).outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        true
+    } catch (_: Exception) { false }
+}
+
 @Composable
 private fun SignaturePad(t: (String, String) -> String, onCancel: () -> Unit, onResetDefault: () -> Unit,
-                         onSave: (List<List<Offset>>, Float, Float) -> Unit) {
+                         onSave: (List<List<Offset>>, Float, Float) -> Unit,
+                         onPickImage: () -> Unit = {}, sigName: String = "", onSaveName: (String) -> Unit = {}) {
+    var nameText by remember { mutableStateOf(sigName) }
     val strokes = remember { mutableStateListOf<List<Offset>>() }
     var current by remember { mutableStateOf<List<Offset>>(emptyList()) }
     var padW by remember { mutableFloatStateOf(1f) }
@@ -1254,7 +1409,7 @@ private fun SignaturePad(t: (String, String) -> String, onCancel: () -> Unit, on
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Color(0xFF211D1A))
             .border(1.dp, Color(0x55E8C18D), RoundedCornerShape(24.dp)).padding(18.dp)) {
             Text(t("ارسم توقيعك بإصبعك", "Draw your signature"), color = Color(0xFFF1E2C8), fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Text(t("سيظهر توقيعك أسفل الورقة بنفس حركة إرث الحروف، ويمكنك تغيير نمط ظهوره من لوحة المظهر.", "It will appear at the foot of the page with the Erth Alhuroof writing motion; change its appearance style in the Look panel."),
+            Text(t("سيظهر توقيعك أسفل الورقة، ويمكنك ضبط حجمه وموضعه وطريقة ظهوره من لوحة المظهر.", "It will appear at the foot of the page; adjust its size, position and appearance in the Look panel."),
                 color = Color(0xFFB99A78), fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp, bottom = 14.dp))
             Box(Modifier.fillMaxWidth().height(190.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xFFF0E0BD))
                 .onSizeChanged { padW = it.width.toFloat(); padH = it.height.toFloat() }
@@ -1285,9 +1440,25 @@ private fun SignaturePad(t: (String, String) -> String, onCancel: () -> Unit, on
                 Chip(false, { strokes.clear(); current = emptyList() }) { Text(t("مسح", "Clear"), color = Color(0xFFF1E2C8), fontSize = 13.sp) }
                 Chip(false, onCancel) { Text(t("إلغاء", "Cancel"), color = Color(0xFFF1E2C8), fontSize = 13.sp) }
             }
+            Spacer(Modifier.height(14.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BasicTextField(value = nameText, onValueChange = { nameText = it }, singleLine = true,
+                    modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(Color(0xFF2A2623)).padding(horizontal = 12.dp, vertical = 12.dp),
+                    textStyle = TextStyle(color = Color(0xFFF1E2C8), fontSize = 15.sp), cursorBrush = SolidColor(Color(0xFFE8C18D)),
+                    decorationBox = { inner -> if (nameText.isEmpty()) Text(t("أو اكتب اسمك ليصبح توقيعاً…", "Or write your name as a signature…"), color = Color(0xFF9B7B59), fontSize = 13.sp); inner() })
+                Chip(false, { onSaveName(nameText) }) { Text(t("اعتماد", "Use"), color = Color(0xFFF1E2C8), fontSize = 13.sp) }
+            }
             Spacer(Modifier.height(10.dp))
+            Chip(false, onPickImage) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Image, null, tint = Color(0xFFE8C18D), modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(t("اختر صورة توقيع من جهازك", "Pick a signature image"), color = Color(0xFFF1E2C8), fontSize = 13.sp)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
             TextButton(onClick = onResetDefault) {
-                Text(t("استعادة توقيع إرث الحروف الافتراضي", "Restore the default Erth Alhuroof signature"), color = Color(0xFFE8C18D), fontSize = 13.sp)
+                Text(t("استعادة التوقيع الافتراضي", "Restore the default signature"), color = Color(0xFFE8C18D), fontSize = 13.sp)
             }
         }
     }
@@ -1394,14 +1565,6 @@ fun LibraryScreen(notes: List<Note>, t: (String, String) -> String, onOpen: (Not
     }
 }
 
-private val readyTexts = listOf(
-    "وحدة" to "وعدتُ وحيداً أجرُّ الخُطى،\nيصاحبني الحزن والذكريات،\nفلا أنا فزتُ بما قد مضى،\nولا أنا دارتُ بما هو آت.",
-    "كرامة" to "من يريدك، لن يجعلك تتسوّل حضوره.\nالاهتمام لا يُطلب، ولا يُستجدى،\nولا يُشترى بالانتظار.\nفاحفظ كرامتك، وامضِ دون أن تلتفت.",
-    "صديق" to "أريد صديقاً واحداً فقط،\nلا يختفي حين يثقل قلبي،\nولا يسألني لماذا تغيّرت،\nبل يجلس بجانبي حتى أعود كما كنت.",
-    "أمل" to "سيأتي يومٌ تنظر فيه إلى الخلف،\nوتبتسم لأنك لم تستسلم،\nرغم كل ليلةٍ ظننتَ أنها لن تنتهي.",
-    "صمت" to "صمتي ليس ضعفاً،\nبل كلامٌ كثيرٌ تعب من أن لا يُسمَع،\nفاخترتُ أن أحفظه في قلبي."
-)
-
 private fun captionFor(text: String): String {
     val first = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: ""
     return first + "\n\nهل لامستك هذه الكلمات؟\n\n#إرث_الحروف #خواطر #شعر #حزين #اقتباسات #كلمات_مؤثرة #اكسبلور #fyp"
@@ -1455,13 +1618,13 @@ private fun backupNotes(context: Context, notes: List<Note>) {
 }
 
 /** Renders the typing animation to a vertical MP4 (720x1280, H.264, no audio) and opens the share sheet. */
-private suspend fun exportVideo(context: Context, text: String, tf: Typeface, paper: Color, ink: Color, speed: Float, signed: Boolean = false, sigStyle: Int = 0) {
+private suspend fun exportVideo(context: Context, text: String, tf: Typeface, paper: Color, ink: Color, speed: Float, signed: Boolean = false, sigStyle: Int = 0, writeMode: Int = 0, shadow: Float = 0f, stretch: Float = 1f, sigSize: Float = 0.56f, sigOpacity: Float = 1f, sigPos: Int = 1) {
     withContext(Dispatchers.IO) {
         var codec: MediaCodec? = null; var muxer: MediaMuxer? = null
         try {
             val w = 720; val h = 1280; val fps = 24
             val chars = clusters(text).size.coerceAtLeast(1)
-            val seconds = (chars / speed.coerceAtLeast(2f)).coerceIn(4f, 25f)
+            val seconds = (chars / speed.coerceIn(1f, 60f)).coerceIn(4f, 40f)
             val typingFrames = (seconds * fps).toInt()
             val holdFrames = if (signed) fps * 2 else fps / 2
             val frames = typingFrames + holdFrames
@@ -1505,7 +1668,7 @@ private suspend fun exportVideo(context: Context, text: String, tf: Typeface, pa
                 c.drawColor(0xFF181818.toInt())
                 val paperPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = paper.toArgb() }
                 c.drawRoundRect(RectF(36f, 90f, w - 36f, h - 90f), 36f, 36f, paperPaint)
-                val layout = buildLayout(text.substring(0, endIdx), tf, 40f, w - 170, ink.toArgb(), 1f, 0.35f, 1.7f)
+                val layout = buildLayout(text.substring(0, endIdx), tf, 40f, w - 170, ink.toArgb(), 1f, 0.35f, 1.7f, shadow, stretch)
                 c.save(); c.translate(85f, 190f); layout.draw(c); c.restore()
                 // blinking typing cursor at the current writing point
                 if (f < typingFrames && (f * 2 / fps) % 2 == 0) {
@@ -1523,20 +1686,32 @@ private suspend fun exportVideo(context: Context, text: String, tf: Typeface, pa
                     val cursorBottom = 190f + layout.getLineBottom(lastLine) - 6f
                     val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFD9412F.toInt() }
                     c.drawRoundRect(RectF(cursorX - 3f, cursorTop, cursorX + 3f, cursorBottom), 3f, 3f, cursorPaint)
+                    if (writeMode == 1) {
+                        // pen nib at the writing point, body leaning back
+                        c.save(); c.rotate(-32f, cursorX, cursorBottom)
+                        val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF241A12.toInt() }
+                        c.drawRoundRect(RectF(cursorX - 13f, cursorBottom - 230f, cursorX + 13f, cursorBottom - 52f), 13f, 13f, bodyPaint)
+                        val goldPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFE7C873.toInt() }
+                        c.drawRect(RectF(cursorX - 13f, cursorBottom - 62f, cursorX + 13f, cursorBottom - 52f), goldPaint)
+                        val nib = android.graphics.Path().apply { moveTo(cursorX - 11f, cursorBottom - 52f); lineTo(cursorX + 11f, cursorBottom - 52f); lineTo(cursorX, cursorBottom); close() }
+                        c.drawPath(nib, goldPaint)
+                        c.restore()
+                    }
                 }
                 // signature appears after typing finishes, in the chosen style (no plain brand text)
                 if (sigBmp != null && f >= typingFrames) {
                     val r = ((f - typingFrames + 1).toFloat() / holdFrames).coerceIn(0f, 1f)
-                    val sigW = 360f; val sigH = sigW * sigBmp.height / sigBmp.width
-                    val left = (w - sigW) / 2f; val top = h - 150f - sigH
+                    val sigW = w * sigSize.coerceIn(0.25f, 0.9f); val sigH = sigW * sigBmp.height / sigBmp.width
+                    val left = when (sigPos) { 0 -> 60f; 2 -> w - 60f - sigW; else -> (w - sigW) / 2f }
+                    val top = h - 150f - sigH
                     fun drawSig(alpha: Float = 1f, dy: Float = 0f, tint: Int = ink.toArgb(), scale: Float = 1f) {
                         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                             isFilterBitmap = true
-                            this.alpha = (255 * alpha.coerceIn(0f, 1f)).toInt()
+                            this.alpha = (255 * (alpha * sigOpacity).coerceIn(0f, 1f)).toInt()
                             colorFilter = PorterDuffColorFilter(tint, PorterDuff.Mode.SRC_IN)
                         }
                         c.save()
-                        if (scale != 1f) c.scale(scale, scale, w / 2f, top + sigH / 2f)
+                        if (scale != 1f) c.scale(scale, scale, left + sigW / 2f, top + sigH / 2f)
                         c.drawBitmap(sigBmp, null, RectF(left, top + dy, left + sigW, top + dy + sigH), paint)
                         c.restore()
                     }

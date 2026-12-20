@@ -92,3 +92,13 @@
 ## الإصدار 1.9.1 — مؤشر الكتابة والتوقيع في الفيديو
 - يظهر مؤشر كتابة وامض عند موضع الكتابة أثناء تصدير الفيديو MP4.
 - لم يعد اسم «إرث الحروف» يُكتب كنص عادي أسفل الفيديو؛ يظهر التوقيع نفسه بعد انتهاء الكتابة بنمط الظهور المختار.
+
+## 2.0.0
+- Signature style renamed by appearance (right-to-left writing, fade, stamp, rise, golden glow, left-to-right).
+- Signature from drawing, gallery image, or typed name; adjustable size, opacity, position, and show-at-end-of-text.
+- Two writing styles: typewriter (as in the video) and a writing pen that follows the text.
+- Speed control from 1 to 60 chars/sec. Ready texts removed.
+- Male voice deepening plus voice effects: echo, hall, very deep, cinematic.
+- Font shadow and font stretch controls; font size slider 10–40; text limit raised to 20000 characters.
+- More background music: piano & sea, night oud, rain, sad strings.
+- Fixes: signature/text no longer clipped at the page edge; countdown has a backdrop.
